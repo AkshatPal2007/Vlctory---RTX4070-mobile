@@ -147,6 +147,63 @@ fn lowered_counted(
 }
 
 #[test]
+fn tiled_wave32_groups_write_each_console_thread_once() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no hardware D3D12 device");
+        return;
+    };
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    };
+    let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: caps has the layout and size required by OPTIONS1.
+    unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS1,
+            (&raw mut caps).cast(),
+            std::mem::size_of_val(&caps) as u32,
+        )
+    }.expect("wave capabilities");
+    if caps.WaveLaneCountMin != 32 || caps.WaveLaneCountMax != 32 {
+        eprintln!("hardware does not use fixed 32-lane waves");
+        return;
+    }
+    for [x, y, z] in [[32, 2, 1], [8, 8, 1], [32, 2, 2]] {
+        let body = [
+            0xD765_0005,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v5, -1, 0
+            0x0B << 25 | 3 << 17 | 2 << 9 | (128 + y), // v_mul_u32_u24 v3, y_size, v2
+            0x4A06_0701, // v_add_nc_u32 v3, v1, v3
+            0x0B << 25 | 3 << 17 | 3 << 9 | (128 + x), // v_mul_u32_u24 v3, x_size, v3
+            0x4A06_0700, // v_add_nc_u32 v3, v0, v3
+            0x3408_0682, // v_lshlrev_b32 v4, 2, v3
+            0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_1000,
+            0x8002_0504, // buffer_atomic_add v5, v4, s[8:11], 0 offen
+        ];
+        let count = x * y * z;
+        let mut native = native_of(&body, false, count);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 2 << 11, threads: [x, y, z] });
+        let program = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let mut shader = lowered(&native, &program, &HashSet::new()).expect("translate tiled wave32");
+        if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            validator.validate(&mut shader.dxil).expect("DXIL validation");
+        }
+        let (root, pipeline) = host.compute_pipeline(&shader).expect("pipeline");
+        let output = host.dispatch(&root, &pipeline, &Dispatch {
+            roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords() as usize]))],
+            views: &[View::RawUav(count)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        }).expect("dispatch");
+        let expected: Vec<_> = (0..count).map(|id| id % 32 + 1).collect();
+        assert_eq!(&output[0][..count as usize], &expected);
+    }
+}
+
+#[test]
 fn a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit() {
     // thread t holds the 16-bit float with bits 0x3C00 + 37 t (1.0 and up, with odd
     // mantissas, so that additions round); all of them store the wave's sum
