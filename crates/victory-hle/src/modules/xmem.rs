@@ -523,6 +523,23 @@ impl Physical {
                 section: s.section.clone(),
             })
     }
+
+    /// Whether this exact range already shows a consecutive run of the same
+    /// physical pages. Leaving its view in place also preserves write guards.
+    fn shows(&self, base: usize, pages: &[Option<Slice>]) -> bool {
+        let Some((at, (len, first))) = self.views.range(..=base).next_back() else {
+            return false;
+        };
+        let offset = base - at;
+        offset.is_multiple_of(PAGE)
+            && pages.len() <= len.saturating_sub(offset) / PAGE
+            && pages.iter().enumerate().all(|(i, page)| {
+                page.as_ref().is_some_and(|page| {
+                    Arc::ptr_eq(&page.section, &first.section)
+                        && page.index == first.index + offset / PAGE + i
+                })
+            })
+    }
 }
 
 /// The title's pages by number.
@@ -1095,6 +1112,13 @@ pub extern "system" fn XMemMapPhysicalPages(
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
+    let slices: Vec<Option<Slice>> = pages.as_ref().map_or_else(Vec::new, |pages| {
+        let table = page_table();
+        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+    });
+    if pages.is_some() && lean() && physical.shows(base, &slices) {
+        return address;
+    }
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
@@ -1103,10 +1127,6 @@ pub extern "system" fn XMemMapPhysicalPages(
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
-    };
-    let slices: Vec<Option<Slice>> = {
-        let table = page_table();
-        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
     let mut i = 0;
     while i < n {
@@ -2047,6 +2067,10 @@ mod tests {
         assert!(!a.is_null() && !b.is_null());
         let at = |p: *mut c_void, page: usize| p.wrapping_byte_add(page * PAGE);
         assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        if lean() {
+            assert_eq!(XMemMapPhysicalPages(at(a, 1), 1, pages[1..].as_ptr()), at(a, 1));
+            assert_eq!(physical().views.get(&(a as usize)).map(|(len, _)| *len), Some(3 * PAGE));
+        }
 
         // The same page at a second address shows the same bytes.
         assert_eq!(
@@ -2102,15 +2126,13 @@ mod tests {
 
     /// A thread that reads a mapped page in place, as the GPU side reads a
     /// texture, never meets the moment in which the runtime has taken the
-    /// page's view away to map it again: mapping the same pages at the same
-    /// address unmaps the view and maps a new one, and without the lock the
-    /// reader faults on a page "reserved, never committed" (the crashes of
-    /// runs 71 and 74).
+    /// view away to change its page order. Without the lock the reader can
+    /// fault on a page that is reserved but temporarily uncommitted.
     #[test]
     fn a_read_in_place_never_meets_the_gap_of_a_remapping() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let mut pages = [0usize; 3];
-        let mut n = 3;
+        let mut pages = [0usize; 4];
+        let mut n = pages.len();
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
         let a = XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -2120,7 +2142,9 @@ mod tests {
             PAGE_READWRITE,
         );
         assert!(!a.is_null());
-        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        let first_order = [pages[0], pages[2], pages[1]];
+        let second_order = [pages[0], pages[3], pages[1]];
+        assert_eq!(XMemMapPhysicalPages(a, 3, first_order.as_ptr()), a);
         // SAFETY: mapped read-write.
         unsafe { a.cast::<u8>().write(1) };
         let first = a as usize;
@@ -2142,15 +2166,13 @@ mod tests {
                 reads
             })
         };
-        for _ in 0..2000 {
-            // The same pages at the same address: the view goes and comes
-            // back, with the same bytes.
-            assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        for order in [second_order, first_order].iter().cycle().take(2000) {
+            assert_eq!(XMemMapPhysicalPages(a, 3, order.as_ptr()), a);
         }
         stop.store(true, Ordering::Relaxed);
         assert!(reader.join().expect("the reader never faulted") > 0);
         assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
-        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(n, pages.as_ptr()), 1);
     }
 
     /// A title thread that reads and writes a page of a view while other
