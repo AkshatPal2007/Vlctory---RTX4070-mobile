@@ -331,7 +331,8 @@ walk takes roughly 700 ms on the 32 GB test system and can be requested with
 
 To log frame-time distributions in a diagnostics build, set
 `-More @{VICTORY_AB='30,VICTORY_BENCHMARK_NOOP'}`. This records a 30-second
-sample without switching any rendering settings. Compare warm-cache runs from
+sample of title frame times without switching any rendering settings. The
+window meter counts frames accepted by DXGI. Compare warm-cache runs from
 the same save and camera position after loading, with Smooth Motion off.
 The log reports mean, median, p90, p95, p99, and the mean rate of the
 slowest 1% of frames. Menu and loading windows should be excluded.
@@ -342,7 +343,7 @@ frames. The figures are from warm 29-second windows in the prologue, with
 similar draw counts. The runs used scripted input and reached the scene at
 slightly different times.
 
-| 720p build | Draws/frame | Mean | Median | p90 | p95 | p99 | Average FPS | 1% low |
+| 720p build | Draws/frame | Mean | Median | p90 | p95 | p99 | Title FPS | 1% low |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Working checkpoint `d5bb973` | 4,546 | 149.6 ms | 146.0 ms | 170.1 ms | — | — | 6.7 | — |
 | Sparse textures, indexed descriptors and adaptive caches | 4,503 | 213.0 ms | 106.9 ms | 562.6 ms | 591.6 ms | 621.5 ms | 4.7 | 1.6 |
@@ -375,6 +376,12 @@ compute groups with multiple full waves on 32-lane hardware. A GPU
 readback test on the RTX 4070 Laptop verified every output for 32×2,
 8×8 and 32×2×2 groups. The shader cache keys use the compiler fingerprint,
 so a build with the updated translator rebuilds stale entries.
+The updated executable's cold 720p run captured populated material and lit
+buffers at 1280×720 and a rendered prison scene in the 1080p output.
+Warm-cache runs of the same executable captured the diner at 480p and 540p
+internal. DXGI reported an occluded window in the automated launches, so
+the captures validate the render buffers and the frame timings measure
+title throughput.
 
 Before the first run, ahead of time (both can be stopped and go on later):
 
