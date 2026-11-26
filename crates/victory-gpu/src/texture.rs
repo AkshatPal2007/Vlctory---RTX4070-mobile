@@ -1182,6 +1182,11 @@ impl Staging {
         self.valid.iter().any(|mask| mask.load(std::sync::atomic::Ordering::Relaxed) != 0)
     }
 
+    fn complete(&self) -> bool {
+        let all = self.all_mips();
+        self.valid.iter().all(|mask| mask.load(std::sync::atomic::Ordering::Relaxed) & all == all)
+    }
+
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self, copied: u32) {

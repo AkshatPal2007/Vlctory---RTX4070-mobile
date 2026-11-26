@@ -13,7 +13,7 @@
 //! it as any texture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -125,7 +125,9 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let Some(staging) = staging.filter(|s| {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
-        copy.ahead.store(LISTED, Relaxed);
+        let _way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        copy.ahead.store(LISTED, Release);
+        LANDED.notify_all();
         return turned_down();
     };
     if super::no_wait() && super::fill_unlocked() {
@@ -152,7 +154,8 @@ pub(crate) fn listed(copy: &HostTexture) {
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
+    // PENDING is set before staging is allocated and the job is registered.
+    while copy.ahead.load(Acquire) == PENDING && started.elapsed().as_millis() < 1000 {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
@@ -228,18 +231,27 @@ impl Worker {
                 }
             }
             value += 1;
-            let result = self.copy(&jobs, value);
+            // Only publish views whose whole mip range is initialized. A
+            // partial snapshot goes back to the regular sparse upload path.
+            let (ready, partial): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| {
+                job.staging.refresh();
+                job.staging.complete()
+            });
+            if !partial.is_empty() {
+                finish(partial, false);
+            }
+            if ready.is_empty() {
+                continue;
+            }
+            let result = self.copy(&ready, value);
             if let Err(e) = &result {
                 tracing::warn!(error = %e, "uploads ahead did not run");
             }
-            finish(jobs, result.is_ok());
+            finish(ready, result.is_ok());
         }
     }
 
     fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        for job in jobs {
-            job.staging.refresh();
-        }
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
@@ -264,10 +276,6 @@ impl Job {
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
         let (s, texture) = (&self.staging, &self.copy.texture);
         for (i, footprint) in s.footprints.iter().enumerate() {
-            let (mip, slice) = s.part(i);
-            if s.valid[slice as usize].load(Relaxed) & (1 << mip) == 0 {
-                continue;
-            }
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -291,18 +299,14 @@ impl Job {
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>, sent: bool) {
     for job in &jobs {
-        if sent && job.staging.has_valid() {
-            let complete = job.staging.valid.iter().fold(u32::MAX, |all, mask| all & mask.load(Relaxed));
+        if sent {
             job.staging.uploaded.store(true, Relaxed);
             job.staging.dirty.store(false, Relaxed);
-            job.staging.note_held(complete);
-            job.copy.ahead.store(DONE, Relaxed);
-            if complete != job.staging.all_mips() {
-                crate::descriptor::host::read_short(job.staging.memory as u64);
-            }
+            job.staging.note_held(job.staging.all_mips());
+            job.copy.ahead.store(DONE, Release);
         } else {
-            job.copy.ahead.store(LISTED, Relaxed);
             crate::descriptor::host::read_short(job.staging.memory as u64);
+            job.copy.ahead.store(LISTED, Release);
         }
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
@@ -340,7 +344,7 @@ fn finish(jobs: Vec<Arc<Job>>, sent: bool) {
 /// Whether `resource`'s host copy was filled here: no list still brings what
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {
-    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Relaxed) == DONE)
+    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Acquire) == DONE)
 }
 
 /// The state of [`HostTexture::ahead`] of a new host copy.
@@ -351,6 +355,44 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_incomplete_ahead_upload_does_not_publish_its_view() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let Some(_) = crate::host::host() else { return };
+        let desc = [3, 0, 0, 0, 1024, 0, 1024, 0xb_0001, 98, 1, 0, 0x105, 0, 0];
+        let size = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: a private allocation that lives through the worker's refresh.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!at.is_null());
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        let top = job.staging.layout.mips[0].offset as usize;
+        // SAFETY: nothing has been queued, and only the range at and beyond
+        // the highest-resolution mip is decommitted.
+        unsafe {
+            at.write_bytes(0x5a, top);
+            assert_ne!(VirtualFree(at.add(top).cast(), size - top, MEM_DECOMMIT), 0);
+        }
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = published.clone();
+        job.then(move || flag.store(true, Release));
+        send(&job);
+        let jobs = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        let (_jobs, timed_out) = LANDED.wait_timeout_while(jobs, std::time::Duration::from_secs(20), |jobs| {
+            jobs.iter().any(|(serial, _)| *serial == copy.serial)
+        }).unwrap_or_else(|e| e.into_inner());
+        assert!(!timed_out.timed_out());
+        assert!(job.staging.has_valid());
+        assert!(!job.staging.complete());
+        assert_eq!(copy.ahead.load(Acquire), LISTED);
+        assert!(!there(texture));
+        assert!(!published.load(Acquire));
+    }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the

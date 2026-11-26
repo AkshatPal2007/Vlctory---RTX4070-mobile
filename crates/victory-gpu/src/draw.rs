@@ -2516,7 +2516,7 @@ impl State {
                 crate::texture::PICKING.set(None);
             }
             let (bytes, whole, has_data) = crate::texture::staged(resource, there.is_none()).unwrap_or((0, true, false));
-            if has_data && shows_other && let Some(handle) = heap.handle(index) {
+            if ahead.is_none() && has_data && shows_other && let Some(handle) = heap.handle(index) {
                 host.texture_slot_flip(list, index, handle);
             }
             if late && let Some(handle) = heap.handle(index) {
