@@ -260,15 +260,15 @@ upscaler then stretches it to the console's output, and menus, the HUD and
 subtitles stay sharp either way. Series S outputs 1920x1080 and Series X
 3840x2160, so the same height is a different render scale on each:
 
-| Script | Console | World drawn at | Render scale | Tested on the RTX 5070 |
+| Script | Console | World drawn at | Render scale | Observed behavior |
 |---|---|---|---|---|
-| `play-S-1080p.ps1` | Series S | 1920x1080 | 1.0 | **crashes at start** (the title stops at a breakpoint; also reported on an RTX 2080) |
+| `play-S-1080p.ps1` | Series S | 1920x1080 | 1.0 | Startup breakpoint reproduced twice on the RTX 4070 Laptop and previously reported on the RTX 5070 and 2080 |
 | `play-S-720p.ps1` | Series S | 1280x720 | 0.667 | RTX 4070 Laptop, prologue and later indoor scenes |
 | `play-S-540p.ps1` | Series S | 960x540 | 0.5 | RTX 4070 Laptop, diner scene |
 | `play-S-480p.ps1` | Series S | 853x480 | 0.444 | RTX 4070 Laptop, prologue |
 | `play-X-2160p.ps1` | Series X | 3840x2160 | 1.0 | yes, about 6 fps |
 | `play-X-1440p.ps1` | Series X | 2560x1440 | 0.667 | not yet |
-| `play-X-1080p.ps1` | Series X | 1920x1080 | 0.5 | yes: the `-SeriesX` default, about 7 fps |
+| `play-X-1080p.ps1` | Series X | 1920x1080 | 0.5 | Verified 1080p scene buffers, 2160p composition and 4.5–5.7 title FPS across two gameplay capture windows on the RTX 4070 Laptop |
 | `play-X-720p.ps1` | Series X | 1280x720 | 0.333 | not yet |
 | `play-X-540p.ps1` | Series X | 960x540 | 0.25 | not yet |
 | `play-X-480p.ps1` | Series X | 853x480 | 0.222 | not yet |
@@ -321,6 +321,8 @@ the 5070. Neither run lost the device; both refused the same 7 programs.
 sets any scale from 0.2 to 1.0.
 
 ### RTX 4070 Laptop diagnostics
+
+The [1080p investigation](docs/rtx4070-fidelity.md) records render-target dimensions, frame times, memory use and discrepancies against the supplied Xbox reference shots.
 
 The 720p launcher keeps the native frame cadence and uses the title's temporal
 upscaler for 1920×1080 output. Idle command lists, staging buffers and eligible
