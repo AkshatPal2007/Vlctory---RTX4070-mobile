@@ -238,12 +238,11 @@ cargo build --locked --profile diag -p victory --features diagnostics
 scripts\play-nvidia.ps1 -Exe <path of your copy's executable>
 ```
 
-`scripts\play-nvidia.ps1` starts a copy of the build named `victory_sm.exe`, so
-NVIDIA Smooth Motion applies every time once it is turned on for that exe in the
-NVIDIA App. `-NoSmoothMotion` runs `victory.exe` itself; `-SeriesX` uses the
-Series X profile (sharper, much slower); `-Quality` gives fewer stretched bodies
-and less rainbow skin for about 7 fps. The fork's own `scripts\play.ps1` is
-still there for AMD cards.
+`scripts\play-nvidia.ps1` runs `victory.exe` directly. Use `-NoSmoothMotion:$false`
+to start `victory_sm.exe` with your NVIDIA App Smooth Motion profile.
+`-SeriesX` selects the Series X profile. The default is Series S at 720p internal and 1080p output,
+using the Quality synchronization and texture paths. `-Quality:$false`
+selects the experimental fast paths. `scripts\play.ps1` is available for AMD cards.
 
 ### Picking a resolution
 
@@ -264,9 +263,9 @@ subtitles stay sharp either way. Series S outputs 1920x1080 and Series X
 | Script | Console | World drawn at | Render scale | Tested on the RTX 5070 |
 |---|---|---|---|---|
 | `play-S-1080p.ps1` | Series S | 1920x1080 | 1.0 | **crashes at start** (the title stops at a breakpoint; also reported on an RTX 2080) |
-| `play-S-720p.ps1` | Series S | 1280x720 | 0.667 | not yet |
-| `play-S-540p.ps1` | Series S | 960x540 | 0.5 | yes: the default, about 18-22 fps |
-| `play-S-480p.ps1` | Series S | 853x480 | 0.444 | not yet |
+| `play-S-720p.ps1` | Series S | 1280x720 | 0.667 | RTX 4070 Laptop, prologue and later indoor scenes |
+| `play-S-540p.ps1` | Series S | 960x540 | 0.5 | RTX 4070 Laptop, diner scene |
+| `play-S-480p.ps1` | Series S | 853x480 | 0.444 | RTX 4070 Laptop, prologue |
 | `play-X-2160p.ps1` | Series X | 3840x2160 | 1.0 | yes, about 6 fps |
 | `play-X-1440p.ps1` | Series X | 2560x1440 | 0.667 | not yet |
 | `play-X-1080p.ps1` | Series X | 1920x1080 | 0.5 | yes: the `-SeriesX` default, about 7 fps |
@@ -302,8 +301,8 @@ which card the game is on. The NVIDIA launcher automatically selects the
 hardware NVIDIA adapter with the most dedicated memory. An explicit adapter
 still overrides that selection.
 
-Measured on the same PC (Ryzen 7 9800X3D), same build and settings
-(`play-S-540p`, the default), one run each in the prison prologue:
+Measured on the same PC (Ryzen 7 9800X3D), same build and earlier speed
+settings at 540p internal, one run each in the prison prologue:
 
 | Card | Slot it sits in | fps | Preparing a frame (CPU) | On the GPU |
 |---|---|---|---|---|
@@ -320,6 +319,62 @@ the 5070. Neither run lost the device; both refused the same 7 programs.
 `-Resolution` works on `play-nvidia.ps1` itself too
 (`-Resolution 720 -SeriesX`), and `-More @{VICTORY_RENDER_SCALE='0.6'}` still
 sets any scale from 0.2 to 1.0.
+
+### RTX 4070 Laptop diagnostics
+
+The 720p launcher keeps the native frame cadence and uses the title's temporal
+upscaler for 1920×1080 output. Idle command lists, staging buffers and eligible
+host copies are reclaimed sooner when Windows runs low on RAM or commit.
+Ordinary RAM and DXGI budget logging stays enabled. The full address-space
+walk takes roughly 700 ms on the 32 GB test system and can be requested with
+`-More @{VICTORY_MEMORY_MAP='1'}`.
+
+To log frame-time distributions in a diagnostics build, set
+`-More @{VICTORY_AB='30,VICTORY_BENCHMARK_NOOP'}`. This records a 30-second
+sample without switching any rendering settings. Compare warm-cache runs from
+the same save and camera position after loading, with Smooth Motion off.
+The log reports mean, median, p90, p95, p99, and the mean rate of the
+slowest 1% of frames. Menu and loading windows should be excluded.
+
+Measured on Windows 11 with an i9-14900HX, RTX 4070 Laptop (8 GB), and 32 GB
+of RAM. Both 720p runs used Quality, 1080p output, copied saves and native
+frames. The figures are from warm 29-second windows in the prologue, with
+similar draw counts. The runs used scripted input and reached the scene at
+slightly different times.
+
+| 720p build | Draws/frame | Mean | Median | p90 | p95 | p99 | Average FPS | 1% low |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Working checkpoint `d5bb973` | 4,546 | 149.6 ms | 146.0 ms | 170.1 ms | — | — | 6.7 | — |
+| Sparse textures, indexed descriptors and adaptive caches | 4,503 | 213.0 ms | 106.9 ms | 562.6 ms | 591.6 ms | 621.5 ms | 4.7 | 1.6 |
+
+One profile caught 326–421 ms inside DXGI `Present`. A later profile in the
+same session measured 0.4–0.6 ms in `Present`. The 720p run lasted about
+50 minutes with scripted input and reached later indoor scenes. Around minute
+30, one window averaged 172.2 ms (5.8 FPS) at 7,768 draws per frame, with
+p95/p99 of 239.0/265.9 ms and a 1% low of 3.6 FPS. The game remained
+running until the test was ended. Indoor exposure and material artifacts
+were still visible. Some heavier scenes still ran out of dynamic descriptor
+slots. Open-world stability and the 20–30 FPS target remain unverified.
+
+Near minute four, the checkpoint tracked 195,820 placed-view shapes and
+the updated renderer tracked 37,273. At that point private memory was
+20.5 GiB on both builds and local GPU usage was about 5.3 and 5.5 GiB,
+respectively, against a 7.0 GiB DXGI budget. Over the longer 720p run,
+tracked peaks were 23.3 GiB private RAM, 24.0 GiB resident RAM, 5.8 GiB
+local GPU memory, and 8.6 GiB shared GPU memory. Windows commit headroom
+briefly reached 357 MiB. Shared GPU memory is already system memory.
+
+Cold-cache logs still refuse Wave64 hashes `02384a60fda6f2d0`,
+`5dc3b25986622949`, and `6f225b641c5b0708`. The native `0x218` compute
+path and the experimental fast synchronization paths need output
+validation. The launcher uses the title's temporal upscaler. DLSS and
+complete ray tracing remain open.
+
+The Wave32 translator now assigns unique console IDs to tiled 2D and 3D
+compute groups with multiple full waves on 32-lane hardware. A GPU
+readback test on the RTX 4070 Laptop verified every output for 32×2,
+8×8 and 32×2×2 groups. The shader cache keys use the compiler fingerprint,
+so a build with the updated translator rebuilds stale entries.
 
 Before the first run, ahead of time (both can be stopped and go on later):
 
@@ -362,7 +417,10 @@ commits taken from elsewhere name the commit and its author.
   recovery and EXEC-aware resource tracing from `8cc31ab` and `f4b48ad`.
 - **[VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)** PRs
   #82, #119, #198, and #199 supplied cascade-shadow lowering and texture
-  residency fixes.
+  residency fixes. PRs #206, #255, and #265 informed placed-view cleanup,
+  memory-pressure limits for idle lists, and descriptor flip lifetime fixes.
+  PR #17 informed the DXGI present-status and frame-meter checks.
+  PR #18 informed the tiled Wave32 compute test and thread ordering.
 - **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
   the ambient light idea, pipeline workers, and work by romainhedouin.
 - **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
