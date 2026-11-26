@@ -679,8 +679,8 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
-fn dropped(pipeline: usize) {
-    crate::pipeline::note_drop(pipeline as This);
+fn dropped(pipeline: usize, list: &HostList) {
+    crate::pipeline::note_drop(pipeline as This, list);
     if let Some(last) = FRAME.lock().unwrap_or_else(|e| e.into_inner()).last_mut() {
         last.push_str(" DROPPED");
     }
@@ -2651,7 +2651,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            crate::pipeline::note_drop(self.pipeline as This);
+            crate::pipeline::note_drop(self.pipeline as This, list);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
@@ -2672,7 +2672,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
-                crate::pipeline::note_drop(self.pipeline as This);
+                crate::pipeline::note_drop(self.pipeline as This, list);
                 self.list_dropped_roots([x, y, z]);
             }
             return;
@@ -3083,7 +3083,7 @@ impl State {
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            dropped(self.pipeline, list);
         }
     }
 
@@ -3624,7 +3624,7 @@ impl State {
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            dropped(self.pipeline, list);
         }
     }
 
@@ -3729,7 +3729,7 @@ impl State {
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            dropped(self.pipeline, list);
         }
     }
 }
@@ -3816,7 +3816,7 @@ impl State {
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            crate::pipeline::note_drop(self.pipeline as This);
+            crate::pipeline::note_drop(self.pipeline as This, list);
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
@@ -3830,9 +3830,17 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        // Use the same graphics PSO here and at bind time. The declared
+        // formats can be refused while the variant for the bound views works.
+        let pipeline = self.pipeline as This;
+        let selected = if kind == DISPATCH {
+            crate::pipeline::host_pipeline(pipeline)
+        } else {
+            crate::pipeline::host_pipeline_for(pipeline, &self.target_formats)
+        };
+        let Some(p) = selected else {
             #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
+            crate::pipeline::note_drop(self.pipeline as This, list);
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256

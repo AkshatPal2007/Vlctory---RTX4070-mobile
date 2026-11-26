@@ -411,6 +411,9 @@ struct Pipeline {
     shaders: Vec<Arc<Shader>>,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
+    /// First stage selected by the process-wide diagnostic skip list.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    skipped_stage: Option<usize>,
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
@@ -484,7 +487,7 @@ static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
 #[cfg(all(windows, feature = "diagnostics"))]
-fn parse_skip_hashes(value: &str) -> Vec<String> {
+fn parse_skip_hashes(value: &str) -> std::collections::HashSet<String> {
     value
         .split(',')
         .map(str::trim)
@@ -504,8 +507,8 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+fn skipped_stage(shaders: &[Arc<Shader>]) -> Option<usize> {
+    static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
@@ -513,31 +516,35 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     if hashes.is_empty() {
         return None;
     }
-    p.shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+    shaders.iter().position(|shader| hashes.contains(&shader.hash))
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    !this.is_null() && pipeline(this).skipped_stage.is_some()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn note_drop(this: This) {
+pub(crate) fn note_drop(this: This, list: &crate::host::HostList) {
     let why = if this.is_null() {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
-        skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
+        p.skipped_stage
+            .map(|i| format!("skipped shader {}", p.shaders[i].hash))
             .or_else(|| make::missing(&p.host))
     };
     if let Some(why) = why {
-        note_why(why);
+        crate::capture::op(std::ptr::from_ref(list) as usize, || {
+            if this.is_null() {
+                format!("DROPPED {why}")
+            } else {
+                format!("DROPPED {why} pipeline={this:?} {:?}", pipeline(this).shaders)
+            }
+        });
+        count_drop(why);
     }
 }
 
@@ -545,6 +552,11 @@ pub(crate) fn note_drop(this: This) {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_why(why: String) {
     crate::capture::op(0, || format!("DROPPED {why}"));
+    count_drop(why);
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn count_drop(why: String) {
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
 }
@@ -600,6 +612,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(all(windows, feature = "diagnostics"))]
+        skipped_stage: skipped_stage(&shaders),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -811,7 +825,7 @@ mod tests {
         assert!(super::parse_skip_hashes(" , ").is_empty());
         assert_eq!(
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
-            ["0123456789abcdef", "0011223344556677"]
+            ["0123456789abcdef", "0011223344556677"].map(str::to_owned).into()
         );
     }
 
