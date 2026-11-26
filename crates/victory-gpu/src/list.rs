@@ -238,12 +238,14 @@ const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 fn idle_list_limit(available: Option<u64>, shared: Option<(u64, u64)>) -> usize {
     const GIB: u64 = 1 << 30;
     let shared_at = |percent| shared.is_some_and(|(budget, used)| budget != 0 && used >= budget / 100 * percent);
+    // Keep enough allocators for flights that land together. An empty pool
+    // under sustained pressure creates new D3D12 lists on every frame.
     if available.is_some_and(|free| free < GIB) || shared_at(92) {
-        0
+        256
     } else if available.is_some_and(|free| free < 2 * GIB) || shared_at(86) {
-        32
+        384
     } else if available.is_some_and(|free| free < 3 * GIB) || shared_at(70) {
-        96
+        448
     } else {
         IDLE_MOST.0
     }
@@ -261,7 +263,7 @@ fn idle_limit() -> usize {
         return limit;
     }
     let shared = crate::host::host().and_then(|host| host.video_memory()).map(|[_, _, budget, used]| (budget, used));
-    let limit = idle_list_limit(crate::host::available_physical_ram(), shared);
+    let limit = idle_list_limit(crate::host::host_memory_headroom(), shared);
     *last = Some((Instant::now(), limit));
     limit
 }
@@ -336,10 +338,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 #[test]
 fn idle_lists_shrink_with_physical_or_shared_memory_pressure() {
     assert_eq!(idle_list_limit(None, None), 512);
-    assert_eq!(idle_list_limit(Some(2 << 30), Some((1000, 690))), 96);
-    assert_eq!(idle_list_limit(None, Some((1000, 860))), 32);
-    assert_eq!(idle_list_limit(Some(512 << 20), None), 0);
-    assert_eq!(idle_list_limit(None, Some((1000, 920))), 0);
+    assert_eq!(idle_list_limit(Some(2 << 30), Some((1000, 690))), 448);
+    assert_eq!(idle_list_limit(None, Some((1000, 860))), 384);
+    assert_eq!(idle_list_limit(Some(512 << 20), None), 256);
+    assert_eq!(idle_list_limit(None, Some((1000, 920))), 256);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
