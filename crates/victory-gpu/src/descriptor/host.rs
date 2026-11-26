@@ -5,7 +5,7 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -113,6 +113,7 @@ impl Made {
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
+    flips: Arc<Mutex<Vec<Flip>>>,
     cpu: usize,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
@@ -253,15 +254,21 @@ static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 struct Flip {
     /// The submission to wait for.
     after: u64,
-    /// The heap (its address), the slot, where its record is and which
-    /// record it was.
-    heap: usize,
+    /// The slot, where its record is and which record it was.
     index: u32,
     handle: u64,
     key: u64,
     /// The frame it was asked in, of a slot that shows nothing of the
     /// texture until then ([`HostHeap::texture_slot_show_after`]).
     late: Option<u64>,
+}
+
+impl Flip {
+    fn enqueue(self, queue: &Weak<Mutex<Vec<Self>>>) {
+        if let Some(queue) = queue.upgrade() {
+            queue.lock().unwrap_or_else(|e| e.into_inner()).push(self);
+        }
+    }
 }
 
 /// Whether a title slot shows a texture that is new to it only once the
@@ -406,8 +413,6 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     Some(texture.clone())
 }
-
-static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
 /// Makes the slots whose new texture's upload has run
 /// ([`HostHeap::texture_slots_flip`]); on any thread. Not if the heap is at
@@ -1560,6 +1565,7 @@ impl HostHeap {
             .flatten();
         let h = HostHeap {
             heap,
+            flips: Arc::default(),
             cpu,
             step,
             count,
@@ -2175,11 +2181,11 @@ impl HostHeap {
         if !self.show_later(index, handle) {
             return;
         }
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let queue = Arc::downgrade(&self.flips);
+        let key = record_key(handle);
         let late = Some(crate::frame::current());
         job.then(move || {
-            let flip = Flip { after: 0, heap, index, handle, key, late };
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            Flip { after: 0, index, handle, key, late }.enqueue(&queue);
         });
     }
 
@@ -2202,11 +2208,11 @@ impl HostHeap {
     }
 
     fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let queue = Arc::downgrade(&self.flips);
+        let key = record_key(handle);
         list.defer_host(move || {
             let after = crate::host::submissions().0;
-            let flip = Flip { after, heap, index, handle, key, late };
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            Flip { after, index, handle, key, late }.enqueue(&queue);
         });
     }
 
@@ -2215,17 +2221,9 @@ impl HostHeap {
     pub(crate) fn texture_slots_flip(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let finished = crate::host::submissions().1;
-        let ready: Vec<Flip> = {
-            let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if flips.is_empty() {
-                return 0;
-            }
-            let own = std::ptr::from_ref(self) as usize;
-            let (ready, wait): (Vec<Flip>, Vec<Flip>) =
-                flips.drain(..).partition(|f| f.after <= finished && f.heap == own);
-            *flips = wait;
-            ready
-        };
+        let ready: Vec<Flip> = self.flips.lock().unwrap_or_else(|e| e.into_inner())
+            .extract_if(.., |flip| flip.after <= finished)
+            .collect();
         let mut flipped = 0;
         for f in ready {
             let _made = self.made.lock(f.index);
@@ -4686,6 +4684,23 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deferred_flip_cannot_reach_a_replacement_heap() {
+        let old = Arc::default();
+        let old_callback = Arc::downgrade(&old);
+        let flip = || Flip { after: 1, index: 0, handle: 0, key: 1, late: None };
+        flip().enqueue(&old_callback);
+        assert_eq!(old.lock().unwrap().len(), 1);
+        drop(old);
+
+        let new = Arc::new(Mutex::new(Vec::<Flip>::new()));
+        flip().enqueue(&old_callback);
+        assert!(old_callback.upgrade().is_none());
+        assert!(new.lock().unwrap().is_empty());
+        flip().enqueue(&Arc::downgrade(&new));
+        assert_eq!(new.lock().unwrap().len(), 1);
+    }
 
     /// A view of a host copy that begins at a later level shows the same
     /// levels of it.

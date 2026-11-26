@@ -234,6 +234,38 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+#[cfg(windows)]
+fn idle_list_limit(available: Option<u64>, shared: Option<(u64, u64)>) -> usize {
+    const GIB: u64 = 1 << 30;
+    let shared_at = |percent| shared.is_some_and(|(budget, used)| budget != 0 && used >= budget / 100 * percent);
+    if available.is_some_and(|free| free < GIB) || shared_at(92) {
+        0
+    } else if available.is_some_and(|free| free < 2 * GIB) || shared_at(86) {
+        32
+    } else if available.is_some_and(|free| free < 3 * GIB) || shared_at(70) {
+        96
+    } else {
+        IDLE_MOST.0
+    }
+}
+
+#[cfg(windows)]
+fn idle_limit() -> usize {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((checked, limit)) = *last
+        && checked.elapsed() < Duration::from_millis(250)
+    {
+        return limit;
+    }
+    let shared = crate::host::host().and_then(|host| host.video_memory()).map(|[_, _, budget, used]| (budget, used));
+    let limit = idle_list_limit(crate::host::available_physical_ram(), shared);
+    *last = Some((Instant::now(), limit));
+    limit
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -269,11 +301,23 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    let limit = idle_limit();
+    let retired = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() > limit {
+            let retired = idle.0.split_off(limit);
+            idle.1 -= retired.iter().map(|item| item.1).sum::<u64>();
+            retired
+        } else {
+            Vec::new()
+        }
+    };
+    drop(retired);
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= limit {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -281,11 +325,21 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < limit && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }
     }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn idle_lists_shrink_with_physical_or_shared_memory_pressure() {
+    assert_eq!(idle_list_limit(None, None), 512);
+    assert_eq!(idle_list_limit(Some(2 << 30), Some((1000, 690))), 96);
+    assert_eq!(idle_list_limit(None, Some((1000, 860))), 32);
+    assert_eq!(idle_list_limit(Some(512 << 20), None), 0);
+    assert_eq!(idle_list_limit(None, Some((1000, 920))), 0);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut

@@ -1330,7 +1330,9 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(mut resource), Some(mut desc)) = (words(resource), words(desc)) {
+        crate::resource::clear_placed_filler(&mut resource);
+        desc[3] = 0; // Alignment before the SRV union.
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1341,7 +1343,11 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(mut resource), Some(mut desc)) = (words(resource), words(desc)) {
+        crate::resource::clear_placed_filler(&mut resource);
+        if desc[1] == 1 {
+            desc[9] = 0; // Trailing padding of the buffer UAV.
+        }
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1802,8 +1808,10 @@ mod tests {
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        crate::resource::clear_placed_filler(&mut resource);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        desc[3] = 0;
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,
@@ -1817,7 +1825,9 @@ mod tests {
             assert_eq!(view(at), Some(View::Constant(address, 512)));
             let placed = 0xd_4940_0000 + n * 0x1_0000;
             (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
-            create_placed_srv(null, &resource, &desc, at);
+            let mut raw_desc = desc;
+            raw_desc[3] = n as u32;
+            create_placed_srv(null, &resource, &raw_desc, at);
             assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
         }
         assert_eq!(entries(), 0, "no table entries");
