@@ -1422,10 +1422,9 @@ extern "system" fn clear_rtv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const RENDER_TARGET: u32 = 0x4;
-        let rtv = host.rtv(Some(texture), record.desc().as_ref());
-        // SAFETY: an open list, a fresh view of a live texture.
-        unsafe {
-            if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
+        if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
+            // SAFETY: an open list and a live texture.
+            unsafe {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
                 list.list.ResourceBarrier(&[crate::host::transition(
                     texture,
@@ -1433,8 +1432,12 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
-            list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        host.with_output_views(|output| {
+            let rtv = output.rtv(&host.device, 0, Some(texture), record.desc().as_ref());
+            // SAFETY: an open list, a fresh view of a live texture.
+            unsafe { list.list.ClearRenderTargetView(rtv, color, rects) };
+        });
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -1476,12 +1479,14 @@ extern "system" fn clear_dsv(
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let dsv = host.dsv(texture, record.depth_desc().as_ref());
-        // SAFETY: an open list, a fresh view of a live texture.
-        unsafe {
-            list.list
-                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
-        };
+        host.with_output_views(|output| {
+            let dsv = output.dsv(&host.device, texture, record.depth_desc().as_ref());
+            // SAFETY: an open list, a fresh view of a live texture.
+            unsafe {
+                list.list
+                    .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            };
+        });
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);

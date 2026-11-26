@@ -1420,6 +1420,26 @@ mod tests {
                 },
             },
         );
+        let other_color = make_tex(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_CLEAR_VALUE {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Anonymous: D3D12_CLEAR_VALUE_0 { Color: [0.0; 4] },
+            },
+        );
+        let other_depth = make_tex(
+            DXGI_FORMAT_D32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            D3D12_CLEAR_VALUE {
+                Format: DXGI_FORMAT_D32_FLOAT,
+                Anonymous: D3D12_CLEAR_VALUE_0 {
+                    DepthStencil: D3D12_DEPTH_STENCIL_VALUE { Depth: 0.5, Stencil: 0 },
+                },
+            },
+        );
         let readback = {
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_READBACK,
@@ -1463,8 +1483,6 @@ mod tests {
             // Replay onto a second host list, exercising `State::replay`.
             let list = host.new_list().unwrap();
             state.replay(&list);
-            let rtv = host.rtv(Some(&color), None);
-            let dsv = host.dsv(&depth, None);
             let vp = D3D12_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -1481,9 +1499,29 @@ mod tests {
             };
             // SAFETY: open command list, live resources and views.
             unsafe {
-                list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
-                list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
-                list.list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
+                host.with_output_views(|output| {
+                    let rtv = output.rtv(&host.device, 0, Some(&color), None);
+                    list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                });
+                host.with_output_views(|output| {
+                    let rtv = output.rtv(&host.device, 0, Some(&color), None);
+                    let dsv = output.dsv(&host.device, &depth, None);
+                    // A worker creating enough descriptors to wrap the old
+                    // shared rings must not retarget this clear and bind.
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            for _ in 0..1024 {
+                                host.with_output_views(|other| {
+                                    other.rtv(&host.device, 0, Some(&other_color), None);
+                                    other.dsv(&host.device, &other_depth, None);
+                                });
+                            }
+                        }).join().unwrap();
+                    });
+                    list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                    list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
+                    list.list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
+                });
                 list.list.RSSetViewports(&[vp]);
                 list.list.RSSetScissorRects(&[rect]);
                 list.list.SetGraphicsRootSignature(&root);

@@ -1014,6 +1014,7 @@ impl State {
         let Some(host) = crate::host::host() else {
             return;
         };
+        let handles = &handles[..handles.len().min(8)];
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -1082,17 +1083,21 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
-        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
-        // SAFETY: an open list; the views were just made.
-        unsafe {
-            list.list.OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                false,
-                dsv.as_ref().map(std::ptr::from_ref),
-            )
-        };
+        host.with_output_views(|output| {
+            let rtvs: Vec<_> = views.iter().enumerate().map(|(slot, (texture, desc))| {
+                output.rtv(&host.device, slot as u32, *texture, desc.as_ref())
+            }).collect();
+            let dsv = dsv.map(|(texture, record)| output.dsv(&host.device, texture, record.depth_desc().as_ref()));
+            // SAFETY: an open list; the views were just made.
+            unsafe {
+                list.list.OMSetRenderTargets(
+                    rtvs.len() as u32,
+                    (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                    false,
+                    dsv.as_ref().map(std::ptr::from_ref),
+                )
+            };
+        });
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set

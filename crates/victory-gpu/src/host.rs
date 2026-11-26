@@ -32,9 +32,12 @@ pub(crate) fn texture_state(state: u32) -> u32 {
     pc_state(state) & !BUFFER_ONLY
 }
 
-/// Render target views live only until their command is recorded, so a
-/// ring of host descriptors is enough.
-const RTV_RING: u32 = 1024;
+/// CPU output descriptors are needed only while a command is recorded.
+pub(crate) struct OutputViews {
+    rtvs: ID3D12DescriptorHeap,
+    dsvs: ID3D12DescriptorHeap,
+    rtv_size: u32,
+}
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
@@ -43,16 +46,10 @@ pub(crate) struct Host {
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
     event: HANDLE,
-    rtvs: ID3D12DescriptorHeap,
-    rtv_size: u32,
-    /// A ring of depth views, used as `rtvs`.
-    dsvs: ID3D12DescriptorHeap,
-    dsv_size: u32,
-    next_dsv: AtomicU32,
+    output_views: Mutex<OutputViews>,
     /// With `VICTORY_D3D12_DEBUG` set (diagnostics builds): the debug
     /// layer's messages.
     messages: Option<ID3D12InfoQueue>,
-    next_rtv: AtomicU32,
     presenter: Mutex<Option<Presenter>>,
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
@@ -937,20 +934,7 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
-        let rtvs: ID3D12DescriptorHeap =
-            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                NumDescriptors: RTV_RING,
-                ..Default::default()
-            })?;
-        let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        let dsvs: ID3D12DescriptorHeap =
-            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-                NumDescriptors: RTV_RING,
-                ..Default::default()
-            })?;
-        let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+        let output_views = Mutex::new(OutputViews::new(&device)?);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
@@ -961,13 +945,8 @@ fn create() -> windows::core::Result<Host> {
             fence,
             submitted: Mutex::new(0),
             event,
-            rtvs,
-            rtv_size,
-            dsvs,
-            dsv_size,
-            next_dsv: AtomicU32::new(0),
+            output_views,
             messages,
-            next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
         })
@@ -1570,7 +1549,6 @@ fn record_plane_pass(
                 },
                 ..Default::default()
             };
-            let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
             let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: pass.cpu + (slot * pass.step) as usize,
@@ -1587,7 +1565,10 @@ fn record_plane_pass(
                 list.SetGraphicsRootSignature(&root);
                 list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
-                list.OMSetRenderTargets(0, None, false, Some(&target));
+                host.with_output_views(|output| {
+                    let target = output.dsv(&host.device, depth, Some(&target));
+                    list.OMSetRenderTargets(0, None, false, Some(&target));
+                });
                 list.RSSetViewports(&[D3D12_VIEWPORT {
                     TopLeftX: 0.0,
                     TopLeftY: 0.0,
@@ -6075,20 +6056,49 @@ impl Host {
         first_error
     }
 
-    /// A host render target view of `resource`, valid until it is recorded.
+    /// Keep scratch descriptors private until the recording call consumes them.
+    pub(crate) fn with_output_views<R>(&self, record: impl FnOnce(&OutputViews) -> R) -> R {
+        thread_local! {
+            static VIEWS: std::cell::OnceCell<Option<OutputViews>> = const { std::cell::OnceCell::new() };
+        }
+        VIEWS.with(|local| match local.get_or_init(|| OutputViews::new(&self.device).ok()) {
+            Some(views) => record(views),
+            None => record(&self.output_views.lock().unwrap_or_else(|e| e.into_inner())),
+        })
+    }
+}
+
+impl OutputViews {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        // SAFETY: CPU-only descriptor heaps for one set of output bindings.
+        unsafe {
+            let heap = |kind, count| device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: count,
+                ..Default::default()
+            });
+            Ok(Self {
+                rtvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8)?,
+                dsvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1)?,
+                rtv_size: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
+            })
+        }
+    }
+
     pub(crate) fn rtv(
         &self,
+        device: &ID3D12Device,
+        slot: u32,
         resource: Option<&ID3D12Resource>,
         desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        let slot = self.next_rtv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
+        assert!(slot < 8);
         // SAFETY: a slot of our heap and a live resource, or none with a
         // description (a typed null view).
         unsafe {
             let mut handle = self.rtvs.GetCPUDescriptorHandleForHeapStart();
             handle.ptr += (slot * self.rtv_size) as usize;
-            self.device
-                .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
+            device.CreateRenderTargetView(resource, desc.map(std::ptr::from_ref), handle);
             handle
         }
     }
@@ -6096,16 +6106,14 @@ impl Host {
     /// A host depth view of `resource`, valid until it is recorded.
     pub(crate) fn dsv(
         &self,
+        device: &ID3D12Device,
         resource: &ID3D12Resource,
         desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        let slot = self.next_dsv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
         // SAFETY: a slot of our heap and a live resource.
         unsafe {
-            let mut handle = self.dsvs.GetCPUDescriptorHandleForHeapStart();
-            handle.ptr += (slot * self.dsv_size) as usize;
-            self.device
-                .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
+            let handle = self.dsvs.GetCPUDescriptorHandleForHeapStart();
+            device.CreateDepthStencilView(resource, desc.map(std::ptr::from_ref), handle);
             handle
         }
     }
