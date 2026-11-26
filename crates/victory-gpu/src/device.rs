@@ -346,17 +346,23 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device method 0x1c8. Native graphics state still needs render-target
-/// formats from the draw. Leave the output null so the caller can fall back.
-extern "system" fn unknown_graphics_pipeline(
+/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
+/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
+/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
+/// object `out` names and uses it.
+/// shortcut: return `E_NOTIMPL` with a null output so the title can continue
+/// without these pipelines. The experimental 0x218 decoder claimed
+/// success for pipelines the host later dropped, and accepting the
+/// native compute path regressed 3D scene rendering.
+extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
     _iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     use std::sync::atomic::{AtomicU32, Ordering};
-    static CALLS: AtomicU32 = AtomicU32::new(0);
-    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
@@ -381,7 +387,7 @@ extern "system" fn unknown_graphics_pipeline(
             .as_ref()
             .and_then(|w| words(w[0] as usize));
         tracing::warn!(
-            slot = "0x1c8",
+            slot = format_args!("{:#x}", SLOT),
             calls,
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
@@ -441,10 +447,10 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = unknown_graphics_pipeline as *const (); // 0x1c8
+    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = pipeline::create_native_compute as *const (); // 0x218
+    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238

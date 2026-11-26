@@ -357,8 +357,7 @@ commits taken from elsewhere name the commit and its author.
   (tippythetaidum) for the face network and 1216 (GamingRipperDoc) for the
   marked constant buffer slots.
 - **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
-  cube gradients, sparse textures, and the decoder for native compute pipelines
-  created through device slot `0x218` from PR #64.
+  cube gradients, sparse textures.
 - **[Cool Fox](https://github.com/DoubleGhosty/cool_fox)**: Wave32 scalar-lane
   recovery and EXEC-aware resource tracing from `8cc31ab` and `f4b48ad`.
 - **[VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)** PRs
