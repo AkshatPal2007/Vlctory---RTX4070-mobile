@@ -55,14 +55,18 @@ struct Phase {
     draws: u64,
 }
 
-/// The frames' mean, median and nine tenths.
-fn summary(frames: &mut [f32]) -> (f32, f32, f32) {
+/// Mean, median, p90, p95 and p99 in ms, then the FPS of the slowest 1%.
+fn summary(frames: &mut [f32]) -> (f32, f32, f32, f32, f32, f32) {
     if frames.is_empty() {
-        return (0.0, 0.0, 0.0);
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     }
     let mean = frames.iter().sum::<f32>() / frames.len() as f32;
     frames.sort_by(f32::total_cmp);
-    (mean, frames[frames.len() / 2], frames[frames.len() * 9 / 10])
+    let n = frames.len();
+    let percentile = |p: usize| frames[(n * p / 100).min(n - 1)];
+    let slow = &frames[n - n.div_ceil(100)..];
+    let low = 1000.0 * slow.len() as f32 / slow.iter().sum::<f32>();
+    (mean, percentile(50), percentile(90), percentile(95), percentile(99), low)
 }
 
 /// The title's present ends on this thread. `change`: called when another
@@ -96,10 +100,10 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     }
     let bits = |number: u64| (number % (1 << asked.switches.len())) as u32;
     let (was, will) = (bits(p.number), bits(number));
-    let (mean, median, most) = summary(&mut p.frames);
+    let (mean, median, p90, p95, p99, low) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
     tracing::info!(
-        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame",
+        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {p90:.1}, p95 {p95:.1}, p99 {p99:.1}, 1% low {low:.1} fps, {:.0} draws a frame",
         p.number,
         on.join(" "),
         p.frames.len(),
@@ -124,8 +128,8 @@ mod tests {
         assert!(parse("10").is_none());
         assert!(parse("x,VICTORY_A").is_none());
         assert!(parse("0,VICTORY_A").is_none());
-        assert_eq!(summary(&mut [30.0, 10.0, 20.0]), (20.0, 20.0, 30.0));
-        assert_eq!(summary(&mut []), (0.0, 0.0, 0.0));
+        assert_eq!(summary(&mut [30.0, 10.0, 20.0]), (20.0, 20.0, 30.0, 30.0, 30.0, 1000.0 / 30.0));
+        assert_eq!(summary(&mut []), (0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
         assert_eq!(pick("VICTORY_NONE_SUCH"), None);
     }
 }
