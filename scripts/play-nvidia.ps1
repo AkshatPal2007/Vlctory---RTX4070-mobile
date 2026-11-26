@@ -9,7 +9,7 @@
 #                  Series S outputs 1080p (so up to 1080 there), Series X 2160p. Default: half the output (540 on S,
 #                  1080 on X). The play-S-*.ps1 and play-X-*.ps1 scripts next to this one call it with each.
 # -Adapter         on a PC with more than one card, the one to use: part of its name (-Adapter 5060) or its index
-#                  (-Adapter '#1'). Default: Windows' default card (the one the main display is on).
+#                  (-Adapter '#1'). Default: automatically select an NVIDIA card.
 # -Build           target\diag (the default, the build all measurements are of) or target\release
 #                  (the release build ignores the ray-tracing skip list: VICTORY_SKIP_PIPELINES is a diagnostics switch)
 # -More            other settings: -More @{VICTORY_PANEL='1'}
@@ -26,6 +26,7 @@ param(
     [hashtable]$More = @{}
 )
 $settings = @{
+    VICTORY_ADAPTER = 'auto-nvidia'
     # This fork's play set (scripts\play.ps1, not -Safe): the speed set.
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_CARD_STEPS = '2'
     VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
@@ -39,10 +40,9 @@ $settings = @{
     VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_MOST = '2'
     # - Black blobs: a NaN a shader writes is made 0 before blur and the temporal upscaler spread it (emit/lower.rs).
     VICTORY_NAN_SCRUB = '1'
-    # Wait for new shaders rather than skip their draws (a hitch the first time a place is seen). Each pipeline is
-    # waited for at most once (VICTORY_PIPELINE_WAIT_ONCE, on by default): one that takes longer no longer stops the
-    # picture in every frame it is in view (pipeline/make.rs).
-    VICTORY_PIPELINE_WAIT_MS = '10000'
+    # Bound cold-cache waits. Screen passes have a separate budget, and the
+    # runtime caps the total time spent waiting for each pipeline.
+    VICTORY_PIPELINE_WAIT_MS = '150'; VICTORY_SCREEN_WAIT_MS = '500'
     # NVIDIA caps the shader-visible view heap at 1,000,000: without more dynamic slots thousands of draws a frame
     # are dropped (descriptor/host.rs dynamic_slots).
     VICTORY_DYNAMIC_SLOTS = '524288'
@@ -51,7 +51,7 @@ $settings = @{
     # Ray walks end at the root while the structure builder is off (emit/intersect.rs).
     VICTORY_BVH_MISS = '1'
     # Memory compares on the card instead of the CPU: 11 -> about 22 fps on Series S.
-    VICTORY_CARD_BUFFERS_MIN_MB = '1'; VICTORY_CARD_BUFFERS_MB = '1536'
+    VICTORY_CARD_BUFFERS_MIN_MB = '1'; VICTORY_CARD_BUFFERS_MB = 'auto'
     # Series S presents the interface as a second plane: laid over the game (compose.rs), else black before gameplay.
     VICTORY_COMPOSE = '1'
 }

@@ -987,7 +987,8 @@ impl Host {
 /// Reject it before creating a device in diagnostics' software-only mode.
 /// LOCAL: the card `VICTORY_ADAPTER` names, for a PC with more than one.
 /// The value is part of the card's name, any case (`5060`, `RTX 5070`), or
-/// its index in DXGI's order (`#1`). Unset: Windows' default card. A value
+/// its index in DXGI's order (`#1`). `auto-nvidia` prefers the NVIDIA card
+/// with the most dedicated memory. Unset: Windows' default card. A value
 /// that matches no hardware card is logged with the list and ignored.
 fn chosen_adapter() -> Option<IDXGIAdapter1> {
     let want = std::env::var("VICTORY_ADAPTER").ok()?;
@@ -999,6 +1000,9 @@ fn chosen_adapter() -> Option<IDXGIAdapter1> {
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
         let index = want.strip_prefix('#').and_then(|n| n.parse::<u32>().ok());
+        let auto_nvidia = want.eq_ignore_ascii_case("auto-nvidia");
+        let needle = want.to_lowercase();
+        let mut best: Option<(usize, u32, String, IDXGIAdapter1)> = None;
         let mut seen = Vec::new();
         for i in 0.. {
             let Ok(adapter) = factory.EnumAdapters1(i) else { break };
@@ -1006,9 +1010,14 @@ fn chosen_adapter() -> Option<IDXGIAdapter1> {
             let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
             let name = String::from_utf16_lossy(&desc.Description[..len]);
             let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+            if auto_nvidia && !software && desc.VendorId == 0x10de
+                && best.as_ref().is_none_or(|(bytes, ..)| desc.DedicatedVideoMemory > *bytes)
+            {
+                best = Some((desc.DedicatedVideoMemory, i, name.clone(), adapter.clone()));
+            }
             let hit = match index {
                 Some(n) => n == i,
-                None => name.to_lowercase().contains(&want.to_lowercase()),
+                None => !auto_nvidia && name.to_lowercase().contains(&needle),
             };
             if hit && !software {
                 tracing::warn!(
@@ -1020,6 +1029,10 @@ fn chosen_adapter() -> Option<IDXGIAdapter1> {
                 return Some(adapter);
             }
             seen.push(format!("#{i} {name}"));
+        }
+        if let Some((bytes, index, name, adapter)) = best {
+            tracing::info!(adapter = %name, index, memory_mb = bytes >> 20, "NVIDIA adapter selected automatically");
+            return Some(adapter);
         }
         tracing::warn!(
             want,
@@ -5649,9 +5662,10 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            lists.push(Some(check));
-        }
+        // A title list can leave a buffer promoted to COPY_DEST. Buffers
+        // decay to COMMON between ExecuteCommandLists calls, so submit
+        // the compare separately before signalling this submission's fence.
+        let check = card.as_ref().and_then(|c| c.check.clone()).map(|list| [Some(list)]);
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
@@ -5689,6 +5703,9 @@ impl Host {
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
+                }
+                if let Some(check) = &check {
+                    self.queue.ExecuteCommandLists(check);
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
@@ -5743,6 +5760,9 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
+                if i + 1 == groups.len() && let Some(check) = &check {
+                    self.queue.ExecuteCommandLists(check);
+                }
                 self.card_sent();
                 let waited = self
                     .queue
@@ -5762,8 +5782,7 @@ impl Host {
                     Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
                 }
             }
-            // With timing on each group is one of `runs` (and the compare
-            // of copies in the card's memory, with the last): every
+            // With timing on each group is one of `runs`: every
             // command's time on the card goes to the sums by pipeline.
             #[cfg(feature = "diagnostics")]
             if timing() {
@@ -8954,13 +8973,14 @@ impl Host {
             if let Some(laid) = &laid {
                 copy.keep(laid);
             }
-            list.CopyResource(&back, laid.as_ref().unwrap_or(texture));
+            let presented = laid.as_ref().unwrap_or(texture);
+            list.CopyResource(&back, presented);
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
-                .then(|| crate::capture::read_back(&self.device, list, texture))
+                .then(|| crate::capture::read_back(&self.device, list, presented))
                 .flatten();
             #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
+            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, presented) };
             #[cfg(feature = "diagnostics")]
             let watched = crate::popwatch::take(&self.device, list, texture);
             #[cfg(feature = "diagnostics")]

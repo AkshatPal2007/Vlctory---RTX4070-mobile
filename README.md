@@ -87,14 +87,17 @@ RTX 5070 12 GB with a Ryzen 7 9800X3D, in the prologue:
 ### Settings that make it faster without changing the picture
 
 5. **Memory compares on the card** (`VICTORY_CARD_BUFFERS_MIN_MB=1`,
-   `VICTORY_CARD_BUFFERS_MB=1536`). Once the settings above had cut the GPU's
+   `VICTORY_CARD_BUFFERS_MB=auto`). The launcher caps comparison buffers at
+   one eighth of the adapter's reported local DXGI budget, up to 1536 MiB.
+   Once the settings above had cut the GPU's
    work, the CPU was the limit: every frame it compared about 190 MB of title
    memory to find what the title had changed. These move the compares of copies
    of 1 MiB or more to the graphics card. Copying back fell from about 27 to
    10 ms a frame, and the frame rate doubled (11 to 21.8 fps).
-6. **Wait for new shaders** (`VICTORY_PIPELINE_WAIT_MS=10000`). Draws wait for
-   a pipeline still being made instead of being skipped: nothing is missing,
-   with a short hitch the first time a place is seen.
+6. **Bound pipeline waits** (`VICTORY_PIPELINE_WAIT_MS=150`,
+   `VICTORY_SCREEN_WAIT_MS=500`). The first visit to a scene can hitch or
+   temporarily omit draws while a pipeline compiles. The pipeline cache and
+   `warm --used` can reduce that cost on later runs.
 7. **NVIDIA Smooth Motion** (by default in `play-nvidia.ps1`). The script
    starts a copy of the build named `victory_sm.exe`; with Smooth Motion turned
    on for that exe in the NVIDIA App, the driver inserts a generated frame
@@ -103,7 +106,7 @@ RTX 5070 12 GB with a Ryzen 7 9800X3D, in the prologue:
 
 ### Code changes (what makes it work on NVIDIA at all)
 
-8. **No more skipped draws on NVIDIA** (`VICTORY_DYNAMIC_SLOTS=524288`,
+8. **Fewer descriptor-related dropped draws on NVIDIA** (`VICTORY_DYNAMIC_SLOTS=524288`,
    `crates/victory-gpu/src/descriptor/host.rs`). NVIDIA caps the shader-visible
    view heap at 1,000,000 views, below the 1,245,184 the title asks for. The
    pool of dynamic descriptor slots (2^18) then ran out, and 1,100-4,800
@@ -295,8 +298,9 @@ What to expect:
 
 On a PC with two cards, `-Adapter` picks one by part of its name or its index
 (`-Adapter 5060`, `-Adapter '#1'`); it sets `VICTORY_ADAPTER`, and the log says
-which card the game is on. Without it the game uses Windows' default card, the
-one the main display is on.
+which card the game is on. The NVIDIA launcher automatically selects the
+hardware NVIDIA adapter with the most dedicated memory. An explicit adapter
+still overrides that selection.
 
 Measured on the same PC (Ryzen 7 9800X3D), same build and settings
 (`play-S-540p`, the default), one run each in the prison prologue:
@@ -353,7 +357,13 @@ commits taken from elsewhere name the commit and its author.
   (tippythetaidum) for the face network and 1216 (GamingRipperDoc) for the
   marked constant buffer slots.
 - **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
-  cube gradients, sparse textures.
+  cube gradients, sparse textures, and the decoder for native compute pipelines
+  created through device slot `0x218` from PR #64.
+- **[Cool Fox](https://github.com/DoubleGhosty/cool_fox)**: Wave32 scalar-lane
+  recovery and EXEC-aware resource tracing from `8cc31ab` and `f4b48ad`.
+- **[VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)** PRs
+  #82, #119, #198, and #199 supplied cascade-shadow lowering and texture
+  residency fixes.
 - **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
   the ambient light idea, pipeline workers, and work by romainhedouin.
 - **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.

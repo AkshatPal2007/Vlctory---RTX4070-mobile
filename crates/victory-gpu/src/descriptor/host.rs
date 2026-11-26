@@ -155,24 +155,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
-    /// How many dynamic slots are free (changed under `next`'s lock): with
-    /// fewer than a table needs, the search is not made. Once the world
-    /// had taken them all, every later table of the frame searched every
-    /// slot before it was refused.
-    free: std::sync::atomic::AtomicU32,
-    /// The shortest table that found no run of free slots since slots were
-    /// last given back (changed under `next`'s lock; `u32::MAX`: none).
-    /// Until something is given back the free runs only shrink, so a table
-    /// of that length or longer is refused without the search. Enough
-    /// slots were free, but in pieces, and every such table walked the
-    /// whole ring before it was refused: 0.33 ms each with 131,072 slots,
-    /// 1.0 s of the recording threads in a frame that refused 3,143 (run
-    /// 45), under the lock all of them need. (A free run that lies across
-    /// the place the search starts from is seen by neither.)
-    too_long: std::sync::atomic::AtomicU32,
+    /// Free ranges, their total slot count, and the shortest failed request
+    /// since the last release. Searches visit runs instead of individual slots.
+    free_dynamic: Mutex<(crate::pool::Ranges, u32, u32)>,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -1008,6 +993,7 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
+            self.held.remove(&index);
         }
     }
 
@@ -1047,6 +1033,7 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            self.held.remove(&index);
         }
     }
 
@@ -1059,6 +1046,7 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
+            self.held.remove(&index);
         }
     }
 
@@ -1283,7 +1271,10 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let at = index - host.count;
+            let taken = (at < host.dynamic).then(|| {
+                !host.free_dynamic.lock().unwrap_or_else(|e| e.into_inner()).0.overlaps(u64::from(at), 1)
+            });
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -1586,9 +1577,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
-            free: std::sync::atomic::AtomicU32::new(extra),
-            too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            free_dynamic: Mutex::new((crate::pool::Ranges::new(u64::from(extra)), extra, u32::MAX)),
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -1701,35 +1690,13 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
-        let cursor = *next as usize;
-        let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let mut guard = self.free_dynamic.lock().unwrap_or_else(|e| e.into_inner());
+        let (ranges, free, too_long) = &mut *guard;
+        let enough = n <= *free && n < *too_long;
+        let found = enough.then(|| ranges.take(u64::from(n), 1)).flatten();
         let Some(first) = found else {
             if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+                *too_long = n;
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
@@ -1743,9 +1710,7 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % end) as u32;
+        *free -= n;
         Some(self.count + first as u32)
     }
 
@@ -2165,7 +2130,7 @@ impl HostHeap {
 
     /// What slot `index` shows until the texture the record at `handle` views
     /// is shown. False: it shows it, or there is none.
-    fn show_later(&self, index: u32, handle: u64) -> bool {
+    pub(crate) fn show_later(&self, index: u32, handle: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let key = record_key(handle);
         let view = view_at(key as u32, (key >> 32) as u32);
@@ -2584,13 +2549,15 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+        if n == 0 || n > self.dynamic.saturating_sub(at) {
+            return;
+        }
+        let mut guard = self.free_dynamic.lock().unwrap_or_else(|e| e.into_inner());
+        let (ranges, free, too_long) = &mut *guard;
+        if !ranges.overlaps(u64::from(at), u64::from(n)) {
+            ranges.give(u64::from(at), u64::from(n));
+            *free += n;
+            *too_long = u32::MAX;
         }
     }
 
@@ -5473,6 +5440,28 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(order.iter().filter(|&&i| i < 100).count(), 3, "every fresh slot is reached: {order:?}");
     }
 
+    #[test]
+    fn card_room_does_not_override_new_texture_retry_deadlines() {
+        let mut q = TextureQueue::default();
+        for i in 0..4 {
+            q.written(i, 1, 0, false);
+        }
+        let due = q.due(1, 4);
+        for &(index, write) in &due {
+            q.hold(index, write, 2);
+            match index {
+                0 => q.later(index, write, 2, 100),
+                1 => q.partly(index, write, 12, 1024),
+                2 => q.recheck(index, write, 12, (1024, 16), 1, 0, 2),
+                3 => q.partly(index, write - 1, 12, 1024),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(q.room(2), 1);
+        assert_eq!(q.due(2, 4).iter().map(|&(index, _)| index).collect::<Vec<_>>(), [3]);
+        assert_eq!(q.due(12, 4).len(), 4);
+    }
+
     /// Slots held back for lack of room on the card are not handed out
     /// until their frame, keep their place, are not counted as waiting
     /// for their memory, and all come back at once when the card has room;
@@ -5802,7 +5791,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
     }
 
     #[test]
-    fn dynamic_search_can_find_a_run_across_the_cursor() {
+    fn dynamic_search_can_find_a_run_across_two_released_ranges() {
         let Some(heap) = HostHeap::new(false, 4) else {
             eprintln!("no host descriptor heap; skipped");
             return;
@@ -5813,7 +5802,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let rest = heap.dynamic(heap.dynamic - 5).unwrap();
         assert_eq!((first, left, right, rest), (4, 5, 7, 9));
 
-        // Reallocating the left half puts the cursor back in the middle.
+        // After reallocating the left half, both parts can be released and coalesced.
         heap.release(left, 2);
         assert_eq!(heap.dynamic(2), Some(left));
         heap.release(left, 2);

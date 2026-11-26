@@ -63,6 +63,24 @@ fn err(e: windows::core::Error) -> String {
 }
 
 impl Host {
+    /// The adapter used for validation and its maximum shader wave width.
+    pub fn adapter_info(&self) -> Result<(String, u32), String> {
+        // SAFETY: device and factory queries with valid output storage.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(self.device.GetAdapterLuid()).map_err(err)?;
+            let desc = adapter.GetDesc1().map_err(err)?;
+            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            ).map_err(err)?;
+            Ok((String::from_utf16_lossy(&desc.Description[..end]), options.WaveLaneCountMax))
+        }
+    }
+
     /// The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
         let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");

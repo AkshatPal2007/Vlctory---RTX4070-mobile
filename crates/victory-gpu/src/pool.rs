@@ -39,7 +39,7 @@ const STAGING_KEPT: usize = 8;
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
+/// Up to half the remaining headroom below 85% of the local budget.
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
@@ -47,7 +47,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep => {
+            // Leave room for resources outside this pool (upstream #119).
+            let limit = (u128::from(budget) * 85 / 100) as u64;
+            let spare = limit.saturating_sub(used) / (2 * BLOCK);
+            spare.clamp(SPARE as u64, SPARE_KEPT as u64) as usize
+        }
         _ => SPARE,
     }
 }
@@ -110,15 +115,15 @@ impl Ripe {
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+pub(crate) struct Ranges(BTreeMap<u64, u64>);
 
 impl Ranges {
-    fn new(size: u64) -> Ranges {
+    pub(crate) fn new(size: u64) -> Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+    pub(crate) fn take(&mut self, len: u64, align: u64) -> Option<u64> {
         let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
@@ -133,7 +138,11 @@ impl Ranges {
         Some(at)
     }
 
-    fn give(&mut self, mut start: u64, mut len: u64) {
+    pub(crate) fn overlaps(&self, start: u64, len: u64) -> bool {
+        self.0.range(..start + len).next_back().is_some_and(|(&at, &size)| at + size > start)
+    }
+
+    pub(crate) fn give(&mut self, mut start: u64, mut len: u64) {
         if let Some((&before, &size)) = self.0.range(..start).next_back()
             && before + size == start
         {
@@ -554,7 +563,10 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
+        const GIB: u64 = 1 << 30;
+        assert_eq!(spares(Some([24 * GIB, 8 * GIB, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([8 * GIB, 5 * GIB, 0, 0]), true), 14);
+        assert_eq!(spares(Some([8 * GIB, 7 * GIB, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);

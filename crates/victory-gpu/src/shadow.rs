@@ -219,10 +219,15 @@ fn card_limits() -> (u64, u64) {
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        let max = std::env::var("VICTORY_CARD_BUFFERS_MB").ok();
+        let max_mb = match max.as_deref().map(str::trim) {
+            Some("auto") => Some(nvidia_card_limit_mb(vram_budget)),
+            value => value.and_then(|v| v.parse().ok()),
+        };
         let (mut min_bytes, max_bytes) = resolve_card_limits(
             vram_budget,
             env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
-            env_mb("VICTORY_CARD_BUFFERS_MB"),
+            max_mb,
         );
         // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
         // least size in KiB, so that it can go under 1 MiB: 64 is every title
@@ -245,6 +250,13 @@ fn card_limits() -> (u64, u64) {
         );
         (min_bytes, max_bytes)
     })
+}
+
+/// The NVIDIA preset leaves space for textures, render targets and the
+/// before-image twins of comparison buffers, which can double their cost.
+fn nvidia_card_limit_mb(local_budget: Option<u64>) -> u64 {
+    const MIB: u64 = 1 << 20;
+    local_budget.filter(|&budget| budget != 0).map_or(512, |budget| (budget / (8 * MIB)).min(1536))
 }
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
@@ -5419,7 +5431,7 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
+        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, nvidia_card_limit_mb, resolve_card_limits,
         tail_of, window_of,
     };
 
@@ -5451,6 +5463,11 @@ mod window_tests {
         assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
         assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
         assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
+        assert_eq!(nvidia_card_limit_mb(None), 512);
+        assert_eq!(nvidia_card_limit_mb(Some(0)), 512);
+        assert_eq!(nvidia_card_limit_mb(Some(7 * GIB)), 896);
+        assert_eq!(nvidia_card_limit_mb(Some(8 * GIB)), 1024);
+        assert_eq!(nvidia_card_limit_mb(Some(16 * GIB)), 1536);
     }
 
     /// An ask that may take any window takes the longest that holds all of

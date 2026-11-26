@@ -61,10 +61,11 @@ impl Job {
         let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
         match then.as_mut() {
             Some(then) => then.push(Box::new(f)),
-            None => {
+            None if self.copy.ahead.load(Relaxed) == DONE => {
                 drop(then);
                 f();
             }
+            None => {}
         }
     }
 }
@@ -227,10 +228,11 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
+            let result = self.copy(&jobs, value);
+            if let Err(e) = &result {
                 tracing::warn!(error = %e, "uploads ahead did not run");
             }
-            finish(jobs);
+            finish(jobs, result.is_ok());
         }
     }
 
@@ -261,7 +263,11 @@ impl Job {
     /// `list` is an open copy list, and the job lives until it has run.
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
         let (s, texture) = (&self.staging, &self.copy.texture);
+        let valid = s.valid.load(Relaxed);
         for (i, footprint) in s.footprints.iter().enumerate() {
+            if valid & (1 << s.part(i).0) == 0 {
+                continue;
+            }
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -283,12 +289,18 @@ impl Job {
 }
 
 /// The jobs' copies have run.
-fn finish(jobs: Vec<Arc<Job>>) {
+fn finish(jobs: Vec<Arc<Job>>, sent: bool) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
+        let valid = job.staging.valid.load(Relaxed);
+        if sent && valid != 0 {
+            job.staging.uploaded.store(true, Relaxed);
+            job.staging.dirty.store(false, Relaxed);
+            job.staging.note_held(valid);
+            job.copy.ahead.store(DONE, Relaxed);
+        } else {
+            job.copy.ahead.store(LISTED, Relaxed);
+            crate::descriptor::host::read_short(job.staging.memory as u64);
+        }
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     {
@@ -313,8 +325,10 @@ fn finish(jobs: Vec<Arc<Job>>) {
             );
         }
         let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
-        for f in then.into_iter().flatten() {
-            f();
+        if job.copy.ahead.load(Relaxed) == DONE {
+            for f in then.into_iter().flatten() {
+                f();
+            }
         }
     }
     crate::descriptor::host::flip_now();

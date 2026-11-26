@@ -2075,7 +2075,15 @@ pub(crate) fn let_go_idle() {
     } else {
         PART
     };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+    let mut from = 0;
+    if part == PART {
+        from = FROM.load(Relaxed);
+        if all.last().is_none_or(|&last| last < from) {
+            // The last batch ended exactly at the end, or its tail retired.
+            from = 0;
+            FROM.store(0, Relaxed);
+        }
+    }
     let mut looked = 0;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
