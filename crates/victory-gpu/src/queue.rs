@@ -1112,9 +1112,8 @@ fn blinks(frame: u64, resource: This, state: u32, shown: Option<bool>) {
     static LAST: std::sync::Mutex<(bool, u64, u64)> = std::sync::Mutex::new((false, 0, 0));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let drawn = crate::draw::drawn();
-    let black = shown.unwrap_or(false);
     let draws = crate::draw::take_frame();
-    if black && !last.0 {
+    if shown == Some(true) && !last.0 {
         last.2 += 1;
         tracing::warn!(
             frame,
@@ -1136,7 +1135,10 @@ fn blinks(frame: u64, resource: This, state: u32, shown: Option<bool>) {
     if AFTER.load(Ordering::Relaxed) == frame {
         tracing::warn!(frame, levels = ?crate::capture::recent_levels(), "levels after the black frame");
     }
-    *last = (black, drawn, last.2);
+    if let Some(black) = shown {
+        last.0 = black;
+    }
+    last.1 = drawn;
 }
 
 /// A run of destination pages: how they are mapped (0 pool pages from

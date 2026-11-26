@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, S_OK, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -8537,6 +8537,9 @@ const BUFFERS: u32 = 2;
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    present_status: windows::core::HRESULT,
+    #[cfg(feature = "diagnostics")]
+    last_slow_present: Option<std::time::Instant>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -9020,7 +9023,30 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            #[cfg(feature = "diagnostics")]
+            let started = std::time::Instant::now();
+            let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            #[cfg(feature = "diagnostics")]
+            {
+                let elapsed = started.elapsed();
+                if elapsed >= std::time::Duration::from_millis(50)
+                    && p.last_slow_present.is_none_or(|last| last.elapsed().as_secs() >= 5)
+                {
+                    p.last_slow_present = Some(started);
+                    tracing::info!(frame, elapsed_ms = elapsed.as_millis(), ?status, "slow DXGI Present");
+                }
+            }
+            if status != p.present_status {
+                if status == S_OK {
+                    tracing::info!(frame, "DXGI is accepting presents again");
+                } else {
+                    tracing::warn!(frame, ?status, "DXGI did not accept the present");
+                }
+                p.present_status = status;
+            }
+            if status != S_OK {
+                return None;
+            }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -9069,6 +9095,9 @@ impl Host {
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                present_status: S_OK,
+                #[cfg(feature = "diagnostics")]
+                last_slow_present: None,
                 width,
                 height,
                 format,
