@@ -138,10 +138,6 @@ impl Ranges {
         Some(at)
     }
 
-    pub(crate) fn overlaps(&self, start: u64, len: u64) -> bool {
-        self.0.range(..start + len).next_back().is_some_and(|(&at, &size)| at + size > start)
-    }
-
     pub(crate) fn give(&mut self, mut start: u64, mut len: u64) {
         if let Some((&before, &size)) = self.0.range(..start).next_back()
             && before + size == start

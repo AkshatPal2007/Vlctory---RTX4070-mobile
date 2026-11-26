@@ -156,9 +156,8 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
-    /// Free ranges, their total slot count, and the shortest failed request
-    /// since the last release. Searches visit runs instead of individual slots.
-    free_dynamic: Mutex<(crate::pool::Ranges, u32, u32)>,
+    /// Free ranges of contiguous dynamic slots.
+    free_dynamic: Mutex<DynamicRanges>,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -196,6 +195,64 @@ pub(crate) struct HostHeap {
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
     placed: std::sync::Arc<Mutex<Spans>>,
+}
+
+/// Search by length and coalesce by position under the same lock.
+#[derive(Default)]
+struct DynamicRanges {
+    by_start: std::collections::BTreeMap<u32, u32>,
+    by_size: std::collections::BTreeSet<(u32, u32)>,
+}
+
+impl DynamicRanges {
+    fn new(size: u32) -> Self {
+        let mut ranges = Self::default();
+        if size != 0 {
+            ranges.insert(0, size);
+        }
+        ranges
+    }
+
+    fn insert(&mut self, start: u32, size: u32) {
+        self.by_start.insert(start, size);
+        self.by_size.insert((size, start));
+    }
+
+    fn remove(&mut self, start: u32, size: u32) {
+        self.by_start.remove(&start);
+        self.by_size.remove(&(size, start));
+    }
+
+    fn take(&mut self, count: u32) -> Option<u32> {
+        let &(size, start) = self.by_size.range((count, 0)..).next()?;
+        self.remove(start, size);
+        if count < size {
+            self.insert(start + count, size - count);
+        }
+        Some(start)
+    }
+
+    fn overlaps(&self, start: u32, count: u32) -> bool {
+        self.by_start.range(..start + count).next_back().is_some_and(|(&at, &size)| at + size > start)
+    }
+
+    fn give(&mut self, mut start: u32, mut count: u32) {
+        if self.overlaps(start, count) {
+            return;
+        }
+        if let Some((&before, &size)) = self.by_start.range(..start).next_back()
+            && before + size == start
+        {
+            self.remove(before, size);
+            (start, count) = (before, count + size);
+        }
+        let after = start + count;
+        if let Some(&size) = self.by_start.get(&after) {
+            self.remove(after, size);
+            count += size;
+        }
+        self.insert(start, count);
+    }
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -1278,7 +1335,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         } else {
             let at = index - host.count;
             let taken = (at < host.dynamic).then(|| {
-                !host.free_dynamic.lock().unwrap_or_else(|e| e.into_inner()).0.overlaps(u64::from(at), 1)
+                !host.free_dynamic.lock().unwrap_or_else(|e| e.into_inner()).overlaps(at, 1)
             });
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
@@ -1583,7 +1640,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            free_dynamic: Mutex::new((crate::pool::Ranges::new(u64::from(extra)), extra, u32::MAX)),
+            free_dynamic: Mutex::new(DynamicRanges::new(extra)),
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -1696,14 +1753,8 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.free_dynamic.lock().unwrap_or_else(|e| e.into_inner());
-        let (ranges, free, too_long) = &mut *guard;
-        let enough = n <= *free && n < *too_long;
-        let found = enough.then(|| ranges.take(u64::from(n), 1)).flatten();
+        let found = self.free_dynamic.lock().unwrap_or_else(|e| e.into_inner()).take(n);
         let Some(first) = found else {
-            if enough {
-                *too_long = n;
-            }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
             #[cfg(feature = "diagnostics")]
@@ -1716,8 +1767,7 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        *free -= n;
-        Some(self.count + first as u32)
+        Some(self.count + first)
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -2550,13 +2600,7 @@ impl HostHeap {
         if n == 0 || n > self.dynamic.saturating_sub(at) {
             return;
         }
-        let mut guard = self.free_dynamic.lock().unwrap_or_else(|e| e.into_inner());
-        let (ranges, free, too_long) = &mut *guard;
-        if !ranges.overlaps(u64::from(at), u64::from(n)) {
-            ranges.give(u64::from(at), u64::from(n));
-            *free += n;
-            *too_long = u32::MAX;
-        }
+        self.free_dynamic.lock().unwrap_or_else(|e| e.into_inner()).give(at, n);
     }
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
@@ -4684,6 +4728,24 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_ranges_choose_the_tightest_fit_and_coalesce_both_neighbors() {
+        let mut free = DynamicRanges::new(32);
+        assert_eq!(free.take(7), Some(0));
+        assert_eq!(free.take(3), Some(7));
+        assert_eq!(free.take(5), Some(10));
+        free.give(0, 7);
+        free.give(10, 5);
+        free.give(11, 2);
+        assert_eq!(free.take(8), Some(10));
+        assert_eq!(free.take(7), Some(0));
+        free.give(0, 7);
+        free.give(10, 8);
+        free.give(7, 3);
+        assert_eq!(free.take(32), Some(0));
+        assert_eq!(free.take(1), None);
+    }
 
     #[test]
     fn a_deferred_flip_cannot_reach_a_replacement_heap() {
