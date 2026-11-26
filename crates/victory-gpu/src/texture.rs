@@ -77,8 +77,8 @@ pub(crate) struct Staging {
     /// of 1,120 textures in one frame of run 18.)
     dirty: std::sync::atomic::AtomicBool,
     uploaded: std::sync::atomic::AtomicBool,
-    /// Mips with complete staging data. Missing mips must never be copied.
-    valid: std::sync::atomic::AtomicU32,
+    /// Complete staged mips per array slice. A volume has one mask.
+    valid: Box<[std::sync::atomic::AtomicU32]>,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -820,13 +820,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         staging.expected.store(there, Relaxed);
     }
-    if !staging.uploaded.load(Relaxed) && staging.valid.load(Relaxed) == 0 {
+    if !staging.uploaded.load(Relaxed) && !staging.has_valid() {
         // Pick the copy ranges now. Refresh them again after any earlier
         // GPU writes have landed, even for a one-shot indexed upload.
         staging.refresh_now(false);
     }
-    let valid = staging.valid.load(Relaxed);
-    if valid == 0 {
+    if !staging.has_valid() {
         list.defer_texture(staging);
         return;
     }
@@ -851,8 +850,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     crate::list::ensure_state(list, resource, COPY_DEST);
     // The staging buffer lives as long as `staging`, which the deferred
     // refresh below holds until the list is reset.
+    let mut complete = staging.all_mips();
     for (i, footprint) in staging.footprints.iter().enumerate() {
-        if valid & (1 << staging.part(i).0) == 0 {
+        let (mip, slice) = staging.part(i);
+        if staging.valid[slice as usize].load(Relaxed) & (1 << mip) == 0 {
+            complete &= !(1 << mip);
             continue;
         }
         #[cfg(feature = "diagnostics")]
@@ -916,7 +918,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     // A host copy that took the place of one with fewer levels: the slots
     // that show that one are made again once this upload has run.
-    if staging.first == staging.level0 && valid == staging.all_mips() && copy.grown.swap(false, Relaxed) {
+    if staging.first == staging.level0 && complete == staging.all_mips() && copy.grown.swap(false, Relaxed) {
         let start = staging.memory as u64;
         list.defer_host(move || crate::descriptor::host::levels_changed_after(start));
     }
@@ -932,12 +934,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         // Once per submission however many of its lists sample the texture.
         list.defer_texture(staging);
         // Then what the list's copy puts in the host copy is known.
-        list.defer_host(move || noted.note_held(valid));
+        list.defer_host(move || noted.note_held(complete));
         return;
     };
     list.defer_texture(staging.clone());
     list.defer_host(move || {
-        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed) & valid, staging.memory as u64);
+        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed) & complete, staging.memory as u64);
         staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
         // A texture picked by index has no staging buffer after this
         // upload: its slots are made due again by the texture pass.
@@ -1176,6 +1178,10 @@ impl Staging {
         (self.first + i as u32 % mips, i as u32 / mips)
     }
 
+    fn has_valid(&self) -> bool {
+        self.valid.iter().any(|mask| mask.load(std::sync::atomic::Ordering::Relaxed) != 0)
+    }
+
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self, copied: u32) {
@@ -1230,8 +1236,7 @@ impl Staging {
                     return false;
                 }
                 last.hash = None;
-                self.detile(read);
-                true
+                self.detile(read)
             }) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
@@ -1318,9 +1323,8 @@ impl Staging {
                 if last.hash == Some(hash) {
                     return size;
                 }
-                last.hash = Some(hash);
+                last.hash = self.detile(tiled).then_some(hash);
                 found_blind(last);
-                self.detile(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -1335,9 +1339,8 @@ impl Staging {
         if last.hash == Some(hash) {
             return size;
         }
-        last.hash = Some(hash);
+        last.hash = self.detile(tiled).then_some(hash);
         found_blind(last);
-        self.detile(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -1355,8 +1358,7 @@ impl Staging {
             }
             let hash = digest(read);
             if last.hash != Some(hash) {
-                last.hash = Some(hash);
-                self.detile(read);
+                last.hash = self.detile(read).then_some(hash);
             }
             true
         });
@@ -1385,11 +1387,11 @@ impl Staging {
                 let src = self.memory.wrapping_add(offset);
                 committed(src, part.len()) && crate::host::read_into(src, part)
             });
-            if valid != 0 {
+            if bytes != 0 {
                 // A digest of the whole texture no longer describes this
                 // staging buffer, which may contain older mips too.
                 last.hash = None;
-                self.detile_mips(read, valid);
+                self.detile_subresources(read, |slice| valid.get(slice).copied().unwrap_or(0));
             }
             bytes
         });
@@ -1404,11 +1406,12 @@ impl Staging {
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, tiled: &[u8]) {
-        self.detile_mips(tiled, self.all_mips());
+    fn detile(&self, tiled: &[u8]) -> bool {
+        let valid = self.all_mips();
+        self.detile_subresources(tiled, |_| valid)
     }
 
-    fn detile_mips(&self, tiled: &[u8], valid: u32) {
+    fn detile_subresources(&self, tiled: &[u8], available: impl Fn(usize) -> u32) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
@@ -1432,69 +1435,96 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
-        let valid = valid & held;
-        for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
-            let (mip, slice) = self.part(i);
-            if valid & (1 << mip) == 0 {
+        let mut success = true;
+        let levels = (self.mips - self.first) as usize;
+        for (slice, valid) in self.valid.iter().enumerate() {
+            let mask = available(slice) & held;
+            if mask == 0 {
                 continue;
             }
-            let f = footprint.Footprint;
-            let pitch = f.RowPitch as usize;
-            // The last row of the last subresource is not padded to its pitch
-            // (VIctory 4fc9d70): to the end of the buffer at most, where a
-            // block of the pool goes on with another texture's.
-            let len = (pitch * rows as usize * f.Depth as usize)
-                .min(self.bytes.saturating_sub(footprint.Offset) as usize);
-            // SAFETY: the subresource's part of the mapped staging buffer.
-            let linear = unsafe {
-                std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
-            };
-            if let Err(e) =
-                self.layout
-                    .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
-            {
-                tracing::warn!(?e, mip, slice, "texture not detiled");
-                return;
+            let start = slice * levels;
+            let mut staged = valid.load(Relaxed);
+            for i in start..start + levels {
+                let mip = self.first + (i - start) as u32;
+                let bit = 1 << mip;
+                if mask & bit == 0 {
+                    continue;
+                }
+                let footprint = &self.footprints[i];
+                let pitch = footprint.Footprint.RowPitch as usize;
+                let depth_pitch = pitch * self.rows[i] as usize;
+                // The final row need not occupy a full pitch in the buffer.
+                let len = (depth_pitch * footprint.Footprint.Depth as usize)
+                    .min(self.bytes.saturating_sub(footprint.Offset) as usize);
+                // SAFETY: the subresource's part of the mapped staging buffer.
+                let linear = unsafe {
+                    std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
+                };
+                if let Err(e) = self.layout.detile(tiled, mip, slice as u32, linear, pitch, depth_pitch) {
+                    staged &= !bit;
+                    tracing::warn!(?e, mip, slice, "texture not detiled");
+                    success = false;
+                } else {
+                    staged |= bit;
+                }
             }
+            valid.store(staged, Relaxed);
         }
-        let previous = self.valid.fetch_or(valid, Relaxed);
         if self.on_demand {
-            self.detiled.store((previous | valid) & held, Relaxed);
+            self.detiled.store(self.valid[0].load(Relaxed) & held, Relaxed);
         }
+        success
     }
 }
 
-/// A mask of completely read mips and the number of source bytes read.
+/// One mask per array slice and the number of source bytes read. A volume
+/// mip is one subresource and is valid only when every required slab is read.
 fn sparse_mips(
     layout: &victory_formats::texture::Layout,
     wanted: u32,
     bytes: &mut [u8],
     mut read: impl FnMut(usize, &mut [u8]) -> bool,
-) -> (u32, usize) {
+) -> (Vec<u32>, usize) {
     use victory_formats::texture::Dimension;
-    if layout.slices != 1 || layout.desc.dimension != Dimension::Tex2d || layout.desc.samples != 1 {
-        return (0, 0);
+    let volume = layout.desc.dimension == Dimension::Tex3d;
+    let mut valid = vec![0; if volume { 1 } else { layout.slices as usize }];
+    if !layout.addressable() {
+        return (valid, 0);
     }
+    let slab_depth = layout.block[2];
+    let slabs = |depth: u32| if volume { depth.div_ceil(slab_depth) } else { 1 };
     let tail = layout.first_tail_mip;
-    let mut valid = 0;
     let mut total = 0;
-    for (mip, level) in layout.mips.iter().enumerate().take(tail as usize) {
-        let bit = 1 << mip;
-        let end = level.offset + u64::from(level.pitch) * u64::from(level.rows) * u64::from(layout.desc.element_bytes);
-        if wanted & bit != 0
-            && let Some(part) = bytes.get_mut(level.offset as usize..end as usize)
-            && read(level.offset as usize, part)
-        {
-            valid |= bit;
+    let mut read_slab = |slab: u32, offset: u64, len: u64| {
+        let at = (u64::from(slab) * layout.slice_size + offset) as usize;
+        if let Some(part) = bytes.get_mut(at..at + len as usize) && read(at, part) {
             total += part.len();
+            return true;
         }
-    }
-    if tail < layout.desc.mips && wanted >> tail != 0
-        && let Some(part) = bytes.get_mut(..layout.alignment.min(layout.slice_size) as usize)
-        && read(0, part)
-    {
-        valid |= (wanted >> tail) << tail;
-        total += part.len();
+        false
+    };
+    for (slice, mask) in valid.iter_mut().enumerate() {
+        let base = slice as u32;
+        for (mip, level) in layout.mips.iter().enumerate().take(tail as usize) {
+            let bit = 1 << mip;
+            let bytes = u64::from(level.pitch) * u64::from(level.rows)
+                * u64::from(layout.desc.element_bytes) * u64::from(slab_depth);
+            if wanted & bit != 0 && (base..base + slabs(level.depth)).all(|s| read_slab(s, level.offset, bytes)) {
+                *mask |= bit;
+            }
+        }
+        let Some(first_tail) = (tail..layout.desc.mips).find(|&mip| wanted & (1 << mip) != 0) else {
+            continue;
+        };
+        let need = slabs(layout.mips[first_tail as usize].depth);
+        let available = (base..base + need)
+            .take_while(|&s| read_slab(s, 0, layout.alignment.min(layout.slice_size)))
+            .count() as u32;
+        for mip in first_tail..layout.desc.mips {
+            if wanted & (1 << mip) != 0 && slabs(layout.mips[mip as usize].depth) <= available {
+                *mask |= 1 << mip;
+            }
+        }
     }
     (valid, total)
 }
@@ -1625,7 +1655,7 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool, bool)> {
         let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
-    Some((s.read as u64, !ask || committed(s.memory, s.read), s.valid.load(std::sync::atomic::Ordering::Relaxed) != 0))
+    Some((s.read as u64, !ask || committed(s.memory, s.read), s.has_valid()))
 }
 
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
@@ -1912,7 +1942,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
-        valid: std::sync::atomic::AtomicU32::new(0),
+        valid: (0..count / (mips - first)).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
@@ -1953,7 +1983,7 @@ mod title_memory_tests {
             part.fill(1);
             true
         });
-        assert_eq!(available, wanted & !1);
+        assert_eq!(available, [wanted & !1]);
         assert_eq!(read, top);
         assert_eq!(bytes[0], 1);
 
@@ -1962,8 +1992,48 @@ mod title_memory_tests {
             part.fill(0);
             true
         });
-        assert_eq!(available, 1, "a completely read, all-zero mip is valid");
+        assert_eq!(available, [1], "a completely read, all-zero mip is valid");
         assert_eq!(read, bytes.len() - top);
+    }
+
+    #[test]
+    fn sparse_array_faces_are_independent_but_volume_slabs_are_not() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        for (dimension, swizzle) in [
+            (Dimension::Tex2d, Swizzle::SW_64KB_S),
+            (Dimension::Tex3d, Swizzle::LINEAR),
+            (Dimension::Tex3d, Swizzle::SW_64KB_S),
+        ] {
+            let volume = dimension == Dimension::Tex3d;
+            let layout = Layout::new(&Desc {
+                dimension,
+                width: 128,
+                height: 128,
+                depth: if volume { 64 } else { 6 },
+                mips: 5,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle,
+            }).unwrap();
+            assert!(layout.slices >= 2);
+            let missing = layout.slice_size as usize + layout.mips[0].offset as usize;
+            let mut bytes = vec![0; layout.size as usize];
+            let read = |at, part: &mut [u8]| {
+                if at == missing {
+                    return false;
+                }
+                part.fill(0x5a);
+                true
+            };
+            let (valid, _) = super::sparse_mips(&layout, 0b11, &mut bytes, read);
+            if volume {
+                assert_eq!(valid, [0b10]);
+            } else {
+                assert_eq!(valid, [0b11, 0b10, 0b11, 0b11, 0b11, 0b11]);
+            }
+            assert_eq!(bytes[missing], 0);
+        }
     }
 
     #[test]
@@ -1997,15 +2067,15 @@ mod title_memory_tests {
             at.write(0x77);
             assert_eq!(staging.refresh_sparse(&mut last, staging.read), top);
             assert_eq!(first_texel(), 0x5a);
-            assert_ne!(staging.valid.load(Relaxed) & 1, 0);
+            assert_ne!(staging.valid[0].load(Relaxed) & 1, 0);
 
             super::unstage(resource);
             let fresh = super::staging(resource, &copy, 0).unwrap();
             assert_eq!(fresh.refresh_sparse(&mut last, fresh.read), top);
-            assert_eq!(fresh.valid.load(Relaxed) & 1, 0);
+            assert_eq!(fresh.valid[0].load(Relaxed) & 1, 0);
             assert_eq!(VirtualAlloc(at.add(top).cast(), size - top, MEM_COMMIT, PAGE_READWRITE), at.add(top).cast());
             assert_eq!(fresh.refresh_sparse(&mut last, fresh.read), fresh.read);
-            assert_ne!(fresh.valid.load(Relaxed) & 1, 0);
+            assert_ne!(fresh.valid[0].load(Relaxed) & 1, 0);
             assert_eq!(*fresh.data.add(fresh.footprints[0].Offset as usize), 0);
             super::unstage(resource);
             assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0);

@@ -263,9 +263,9 @@ impl Job {
     /// `list` is an open copy list, and the job lives until it has run.
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
         let (s, texture) = (&self.staging, &self.copy.texture);
-        let valid = s.valid.load(Relaxed);
         for (i, footprint) in s.footprints.iter().enumerate() {
-            if valid & (1 << s.part(i).0) == 0 {
+            let (mip, slice) = s.part(i);
+            if s.valid[slice as usize].load(Relaxed) & (1 << mip) == 0 {
                 continue;
             }
             let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -291,12 +291,15 @@ impl Job {
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>, sent: bool) {
     for job in &jobs {
-        let valid = job.staging.valid.load(Relaxed);
-        if sent && valid != 0 {
+        if sent && job.staging.has_valid() {
+            let complete = job.staging.valid.iter().fold(u32::MAX, |all, mask| all & mask.load(Relaxed));
             job.staging.uploaded.store(true, Relaxed);
             job.staging.dirty.store(false, Relaxed);
-            job.staging.note_held(valid);
+            job.staging.note_held(complete);
             job.copy.ahead.store(DONE, Relaxed);
+            if complete != job.staging.all_mips() {
+                crate::descriptor::host::read_short(job.staging.memory as u64);
+            }
         } else {
             job.copy.ahead.store(LISTED, Relaxed);
             crate::descriptor::host::read_short(job.staging.memory as u64);
